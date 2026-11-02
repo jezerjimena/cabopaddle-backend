@@ -390,8 +390,8 @@ const EXTRA_FOTOS = 200;
      · Familia: exactamente 2 adultos + 2 menores de 7 años, 15% menos.
      · Grupo: 6 personas o más, 20% menos sobre el total.
    Los descuentos no se suman: aplica uno solo. */
-const PRECIO_ADULTO = 1100;
-const PRECIO_MENOR = 550;
+const PRECIO_ADULTO = 1200;
+const PRECIO_MENOR = 600;
 const DESCUENTOS = {
   familia: { pct: 0.15, adultos: 2, ninos: 2 },
   grupo:   { pct: 0.20, desde: 6 }
@@ -401,7 +401,12 @@ const DESCUENTOS = {
    la misma tarifa: cambia solo el descuento que les toca por tamaño. */
 const TOUR = { adulto: PRECIO_ADULTO, nino: PRECIO_MENOR, min: 2, max: 10, descuentos: true, fotosExtra: true };
 // Yoga, meditación y tarot ya incluyen las fotos del momento: no llevan el extra.
-const BIENESTAR = { adulto: 990, nino: 500, min: 1, max: 8, descuentos: false, fotosExtra: false };
+const BIENESTAR = { adulto: 990, nino: 500, min: 1, max: 8, descuentos: false, fotosExtra: false, bienestar: true };
+
+/* BIENESTAR APAGADO (yoga, meditación y tarot), desde el 2 de noviembre de 2026.
+   false = el servidor NO los cobra aunque alguien mande la petición a mano.
+   true  = encendido. Tiene que valer lo mismo que BIENESTAR_ACTIVO en booking.js. */
+const BIENESTAR_ACTIVO = false;
 
 const PAQUETES = {
   tour:       { ...TOUR, nombre: 'Tour Privado al Arco' },
@@ -422,6 +427,7 @@ const ALIAS = {
 function cotizar(paqueteId, adultos, ninos, conFotos) {
   const p = PAQUETES[ALIAS[paqueteId] || paqueteId];
   if (!p) return { error: 'Ese paquete no existe' };
+  if (p.bienestar && !BIENESTAR_ACTIVO) return { error: 'Esa experiencia no está disponible por ahora' };
 
   adultos = parseInt(adultos, 10) || 0;
   ninos = parseInt(ninos, 10) || 0;
@@ -471,7 +477,7 @@ const MONTOS_VALIDOS = (() => {
         if (a + n < p.min) continue;
         for (const conFotos of [false, true]) {
           const c = cotizar(id, a, n, conFotos);
-          set.add(c.total);
+          if (!c.error) set.add(c.total);
         }
       }
     }
@@ -626,7 +632,7 @@ app.post('/api/capturar-orden', async (req, res) => {
 //  · Gmail (respaldo): intenta iniciar sesión por SMTP.
 let ultimaVerificacion = { t: 0, r: null };
 app.get('/salud', async (req, res) => {
-  const base = { ok: true, version: '2026-10-30-diez', correo: !!(RESEND_API_KEY || transporter), via: RESEND_API_KEY ? 'resend' : (transporter ? 'smtp' : null) };
+  const base = { ok: true, version: '2026-11-02-1200', correo: !!(RESEND_API_KEY || transporter), via: RESEND_API_KEY ? 'resend' : (transporter ? 'smtp' : null) };
   if (req.query.correo !== '1' || !(RESEND_API_KEY || transporter)) return res.json(base);
   if (Date.now() - ultimaVerificacion.t > 60000) {
     ultimaVerificacion.t = Date.now();
