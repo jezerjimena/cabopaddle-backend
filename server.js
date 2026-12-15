@@ -3,6 +3,8 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const nodemailer = require('nodemailer');
+const cupos = require('./cupos');
+const crypto = require('crypto');
 
 const app = express();
 app.use(cors());
@@ -25,6 +27,17 @@ const EMAIL_DESTINO = process.env.EMAIL_DESTINO || EMAIL_USER || 'cabopaddle@gma
    solo funciona en un plan de pago de Render o en tu computadora. */
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim() || undefined;
 const EMAIL_REMITENTE = process.env.EMAIL_REMITENTE || 'Cabo Paddle <reservas@cabopaddle.com.mx>';
+
+/* ── Calendario de cupos (base de datos gratis en Upstash Redis) ────────────
+   Variables en Render: UPSTASH_REDIS_REST_URL y UPSTASH_REDIS_REST_TOKEN.
+   Sin ellas el calendario NO funciona y el servidor se porta como antes (sin
+   revisar lugares), por eso hay que ponerlas ANTES de publicar la página nueva.
+   ADMIN_CLAVE es la contraseña de tu pantalla privada (admin.html). */
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim();
+const UPSTASH_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+const ejecutarRedis = (UPSTASH_URL && UPSTASH_TOKEN) ? cupos.ejecutorUpstash(axios, UPSTASH_URL, UPSTASH_TOKEN) : null;
+const almacen = ejecutarRedis ? cupos.crear(ejecutarRedis) : null;
+const ADMIN_CLAVE = (process.env.ADMIN_CLAVE || '').trim();
 
 const transporter = (EMAIL_USER && EMAIL_APP_PASSWORD)
   ? nodemailer.createTransport({
@@ -110,6 +123,22 @@ async function enviarMail({ to, subject, html, replyTo, clave }) {
   throw new Error('No hay ningún servicio de correo configurado (falta RESEND_API_KEY)');
 }
 
+const ETIQUETA_TURNO = {
+  es: { 1: 'Turno 1 · 6:00 – 9:00 am', 2: 'Turno 2 · 10:00 am – 12:00 pm' },
+  en: { 1: 'Shift 1 · 6:00 – 9:00 am', 2: 'Shift 2 · 10:00 am – 12:00 pm' }
+};
+function etiquetaTurno(turno, idioma) {
+  return ETIQUETA_TURNO[idioma === 'en' ? 'en' : 'es'][parseInt(turno, 10)] || '';
+}
+// "2 tablas · 1 kayak doble" (o "2 tablas+1 kayak" en corto, para la descripción de PayPal).
+function equipoTexto(tablas, kayaks, idioma, corto) {
+  const t = parseInt(tablas, 10) || 0, k = parseInt(kayaks, 10) || 0, en = idioma === 'en';
+  const partes = [];
+  if (t) partes.push(t + (en ? (t === 1 ? ' paddle board' : ' paddle boards') : (t === 1 ? ' tabla' : ' tablas')));
+  if (k) partes.push(k + (en ? (k === 1 ? ' double kayak' : ' double kayaks') : (k === 1 ? (corto ? ' kayak' : ' kayak doble') : (corto ? ' kayaks' : ' kayaks dobles'))));
+  return partes.join(corto ? '+' : ' · ');
+}
+
 function fila(etiqueta, valor) {
   if (valor === undefined || valor === null || valor === '') return '';
   return `<tr>
@@ -135,6 +164,10 @@ async function enviarCorreoReserva(reserva, captureData) {
     ? `<p style="margin:14px 26px 0;padding:10px 14px;background:#FBEDEC;color:#B4453C;border-radius:8px;font-size:13px;">⚠️ <strong>Revisa este cobro:</strong> se cobraron $${cobrado} y por las reglas de precio debían ser $${esperado}.</p>`
     : '';
 
+  const avisoSinCupo = reserva.sinCupo
+    ? `<p style="margin:14px 26px 0;padding:10px 14px;background:#FBEDEC;color:#B4453C;border-radius:8px;font-size:13px;">⚠️ <strong>Esta reserva no quedó apartada en el calendario</strong> (se creó antes de activarlo). Confirma con el cliente por WhatsApp que haya lugar y apúntala en tu pantalla privada.</p>`
+    : '';
+
   const html = `
   <div style="font-family:Arial,Helvetica,sans-serif;background:#FBF7F0;padding:24px;">
     <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #eee;">
@@ -143,11 +176,14 @@ async function enviarCorreoReserva(reserva, captureData) {
         <p style="margin:6px 0 0;color:#8FBAC9;font-size:13px;">Cabo Paddle — notificación automática</p>
       </div>
 
+      ${avisoSinCupo}
       <p style="margin:18px 26px 6px;color:#16323D;font-size:15px;font-weight:bold;">📋 Datos de la reserva</p>
       <table style="width:100%;border-collapse:collapse;">
         ${fila('Experiencia', reserva.tour)}
         ${fila('Fecha', fechaLarga(reserva.fecha))}
-        ${fila('Hora', reserva.horaTexto || reserva.hora)}
+        ${reserva.turno ? fila('Turno', etiquetaTurno(reserva.turno, 'es')) : fila('Hora', reserva.horaTexto || reserva.hora)}
+        ${reserva.turno ? fila('Tipo de salida', reserva.privada ? 'PRIVADA: se lleva todo el turno' : 'Compartida') : ''}
+        ${fila('Equipo', equipoTexto(reserva.tablas, reserva.kayaks, 'es'))}
         ${fila(reserva.etiquetaAdultos || 'Adultos', reserva.adultos)}
         ${fila(reserva.etiquetaNinos || 'Niños', reserva.ninos)}
         ${fila('Cliente', reserva.nombre)}
@@ -193,7 +229,7 @@ async function enviarCorreoReserva(reserva, captureData) {
   return enviarMail({
     to: EMAIL_DESTINO,
     replyTo: correoValido(reserva.email),
-    subject: `🌊 Nueva reserva pagada — ${lineaSegura(reserva.nombre || nombrePagador || 'Cliente', 60)}${reserva.fecha ? ' · ' + fechaLarga(reserva.fecha, true) : ''}`,
+    subject: `🌊 Nueva reserva pagada — ${lineaSegura(reserva.nombre || nombrePagador || 'Cliente', 60)}${reserva.fecha ? ' · ' + fechaLarga(reserva.fecha, true) : ''}${reserva.turno ? ' · T' + parseInt(reserva.turno, 10) : ''}`,
     html,
     clave: pago.id ? `reserva-${pago.id}` : undefined
   });
@@ -217,27 +253,27 @@ const URL_SITIO = 'https://cabopaddle.com.mx';
 const TEXTOS_CLIENTE = {
   es: {
     asunto: 'Pago recibido — cabopaddle', titulo: '¡Pago recibido!', sub: 'cabopaddle · Cabo San Lucas',
-    hola: (n) => `Hola ${n},`, intro: 'Gracias por reservar con nosotros. Ya tenemos tu pago y estamos revisando la disponibilidad de esa salida.',
-    resumen: 'Tu reserva', exp: 'Experiencia', fecha: 'Fecha', hora: 'Horario', personas: 'Personas', fotos: 'Fotos del recorrido',
+    hola: (n) => `Hola ${n},`, intro: 'Gracias por reservar con nosotros. Ya tenemos tu pago y tu lugar quedó apartado en el turno que elegiste.',
+    resumen: 'Tu reserva', exp: 'Experiencia', fecha: 'Fecha', hora: 'Horario', turno: 'Turno', equipo: 'Equipo', tipo: 'Tipo de salida', compartida: 'Compartida (hasta 8 personas)', privada: 'Privada: solo tu grupo', personas: 'Personas', fotos: 'Fotos del recorrido',
     fotosSi: 'Incluidas', fotosNo: 'No incluidas', total: 'Total pagado', ref: 'Referencia de pago',
     sigTitulo: 'Qué sigue',
-    pasos: ['Te escribimos por WhatsApp <strong>en menos de 1 hora</strong> para confirmar tu fecha y horario.', 'Te mandamos el punto de encuentro exacto con ubicación.', 'Llegas <strong>15 minutos antes</strong>, con traje de baño puesto.'],
+    pasos: ['Tu lugar <strong>ya está apartado</strong>: no tienes que esperar confirmación.', 'Te escribimos por WhatsApp con la <strong>hora exacta de llegada</strong> y el punto de encuentro con ubicación.', 'Llegas <strong>15 minutos antes</strong>, con traje de baño puesto.'],
     puntoTitulo: 'Punto de encuentro', mapa: 'Ver en Google Maps',
     politicaTitulo: 'Cancelaciones y cambios',
-    politica: ['Si cancelas con <strong>48 horas o más</strong> de anticipación, te devolvemos tu dinero.', 'Con menos tiempo no hay reembolso, pero <strong>reagendamos tu salida para otro día</strong>, según disponibilidad.', 'Si esa salida ya estuviera ocupada, te ofrecemos otro horario o te devolvemos el 100% de lo que pagaste.'],
+    politica: ['Si cancelas con <strong>48 horas o más</strong> de anticipación, te devolvemos tu dinero.', 'Con menos tiempo no hay reembolso, pero <strong>reagendamos tu salida para otro día</strong>, según disponibilidad.'],
     dudas: '¿Dudas o cambios? Responde a este correo o escríbenos por WhatsApp:', auto: 'Este correo es una confirmación automática de tu pago.',
     adulto: ['adulto', 'adultos'], menor: ['menor de 7 años', 'menores de 7 años'], nino: ['niño', 'niños']
   },
   en: {
     asunto: 'Payment received — cabopaddle', titulo: 'Payment received!', sub: 'cabopaddle · Cabo San Lucas',
-    hola: (n) => `Hi ${n},`, intro: "Thank you for booking with us. We have your payment and we're checking availability for that departure.",
-    resumen: 'Your booking', exp: 'Experience', fecha: 'Date', hora: 'Time', personas: 'Group', fotos: 'Tour photos',
+    hola: (n) => `Hi ${n},`, intro: "Thank you for booking with us. We have your payment and your spot is held in the shift you chose.",
+    resumen: 'Your booking', exp: 'Experience', fecha: 'Date', hora: 'Time', turno: 'Shift', equipo: 'Equipment', tipo: 'Type of tour', compartida: 'Shared (up to 8 people)', privada: 'Private: just your group', personas: 'Group', fotos: 'Tour photos',
     fotosSi: 'Included', fotosNo: 'Not included', total: 'Total paid', ref: 'Payment reference',
     sigTitulo: 'What happens next',
-    pasos: ["We message you on WhatsApp <strong>within 1 hour</strong> to confirm your date and time.", 'We send you the exact meeting point with a map pin.', 'You arrive <strong>15 minutes early</strong>, swimsuit already on.'],
+    pasos: ['Your spot is <strong>already held</strong>: no need to wait for a confirmation.', 'We message you on WhatsApp with your <strong>exact arrival time</strong> and the meeting point with a map pin.', 'You arrive <strong>15 minutes early</strong>, swimsuit already on.'],
     puntoTitulo: 'Meeting point', mapa: 'Open in Google Maps',
     politicaTitulo: 'Cancellations & changes',
-    politica: ['If you cancel <strong>48 hours or more</strong> ahead, we refund your money.', 'With less notice there is no refund, but <strong>we reschedule your departure for another day</strong>, subject to availability.', 'If that departure is already taken, we offer you another time or refund 100% of what you paid.'],
+    politica: ['If you cancel <strong>48 hours or more</strong> ahead, we refund your money.', 'With less notice there is no refund, but <strong>we reschedule your departure for another day</strong>, subject to availability.'],
     dudas: 'Questions or changes? Reply to this email or message us on WhatsApp:', auto: 'This is an automatic confirmation of your payment.',
     adulto: ['adult', 'adults'], menor: ['child under 7', 'children under 7'], nino: ['child', 'children']
   }
@@ -274,8 +310,10 @@ async function enviarCorreoCliente(reserva, captureData) {
       <table style="width:100%;border-collapse:collapse;">
         ${fila2(T.exp, reserva.nombrePaquete || (cuenta && cuenta.nombre) || '')}
         ${fila2(T.fecha, fechaLarga(reserva.fecha, false, idioma))}
-        ${fila2(T.hora, reserva.horaTexto || reserva.hora)}
+        ${reserva.turno ? fila2(T.turno, etiquetaTurno(reserva.turno, idioma)) : fila2(T.hora, reserva.horaTexto || reserva.hora)}
+        ${reserva.turno ? fila2(T.tipo, reserva.privada ? T.privada : T.compartida) : ''}
         ${fila2(T.personas, gente)}
+        ${fila2(T.equipo, equipoTexto(reserva.tablas, reserva.kayaks, idioma))}
         ${cuenta && cuenta.esTour ? fila2(T.fotos, cuenta.fotos ? T.fotosSi : T.fotosNo) : ''}
         ${fila2(T.total, monto)}
         ${fila2(T.ref, pago.id)}
@@ -387,19 +425,27 @@ const EXTRA_FOTOS = 200;
    booking.js:
      · PRECIO_ADULTO lo paga cada adulto y cada niño de 7 años en adelante.
      · PRECIO_MENOR lo pagan los menores de 7 años: el 50%.
-     · Familia: exactamente 2 adultos + 2 menores de 7 años, 15% menos.
-     · Grupo: 6 personas o más, 20% menos sobre el total.
+     · Familia: exactamente 2 adultos + 2 menores de 7 años, 10% menos.
+     · Grupo: 6 personas o más, 15% menos sobre el total.
    Los descuentos no se suman: aplica uno solo. */
 const PRECIO_ADULTO = 1200;
 const PRECIO_MENOR = 600;
 const DESCUENTOS = {
-  familia: { pct: 0.15, adultos: 2, ninos: 2 },
-  grupo:   { pct: 0.20, desde: 6 }
+  familia: { pct: 0.10, adultos: 2, ninos: 2 },
+  grupo:   { pct: 0.15, desde: 6 }
 };
 
 /* Las tres opciones de tour (tour, familia, grupo6) son la misma salida con
    la misma tarifa: cambia solo el descuento que les toca por tamaño. */
-const TOUR = { adulto: PRECIO_ADULTO, nino: PRECIO_MENOR, min: 2, max: 10, descuentos: true, fotosExtra: true };
+const TOUR = { adulto: PRECIO_ADULTO, nino: PRECIO_MENOR, min: 2, max: cupos.CAPACIDAD.personas, descuentos: true, fotosExtra: true };
+
+/* SALIDA PRIVADA: se lleva todo el turno y cuesta más. Está APAGADA hasta que el
+   dueño dé el precio (PRIVADA_ACTIVA = false: el servidor no la cobra). Cuando se
+   active, cámbiala también en booking.js del sitio y pon los precios aquí. */
+const PRIVADA_ACTIVA = false;
+const PRECIO_PRIVADO_ADULTO = 0;
+const PRECIO_PRIVADO_MENOR = 0;
+const PRIVADA = { adulto: PRECIO_PRIVADO_ADULTO, nino: PRECIO_PRIVADO_MENOR, min: 2, max: cupos.CAPACIDAD.personas, descuentos: false, fotosExtra: true, privada: true };
 // Yoga, meditación y tarot ya incluyen las fotos del momento: no llevan el extra.
 const BIENESTAR = { adulto: 990, nino: 500, min: 1, max: 8, descuentos: false, fotosExtra: false, bienestar: true };
 
@@ -409,9 +455,10 @@ const BIENESTAR = { adulto: 990, nino: 500, min: 1, max: 8, descuentos: false, f
 const BIENESTAR_ACTIVO = false;
 
 const PAQUETES = {
-  tour:       { ...TOUR, nombre: 'Tour Privado al Arco' },
-  familia:    { ...TOUR, nombre: 'Tour Privado al Arco (en familia)' },
-  grupo6:     { ...TOUR, nombre: 'Tour Privado al Arco (entre amigos)' },
+  tour:       { ...TOUR, nombre: 'Tour al Arco (salida compartida)' },
+  familia:    { ...TOUR, nombre: 'Tour al Arco (en familia, compartida)' },
+  grupo6:     { ...TOUR, nombre: 'Tour al Arco (entre amigos, compartida)' },
+  privado:    { ...PRIVADA, nombre: 'Tour al Arco (salida privada)' },
   yoga:       { ...BIENESTAR, nombre: 'Yoga en Paddle' },
   meditacion: { ...BIENESTAR, nombre: 'Meditación Guiada' },
   tarot:      { ...BIENESTAR, nombre: 'Tarot a la Orilla' }
@@ -428,6 +475,7 @@ function cotizar(paqueteId, adultos, ninos, conFotos) {
   const p = PAQUETES[ALIAS[paqueteId] || paqueteId];
   if (!p) return { error: 'Ese paquete no existe' };
   if (p.bienestar && !BIENESTAR_ACTIVO) return { error: 'Esa experiencia no está disponible por ahora' };
+  if (p.privada && !PRIVADA_ACTIVA) return { error: 'La salida privada no está disponible por ahora' };
 
   adultos = parseInt(adultos, 10) || 0;
   ninos = parseInt(ninos, 10) || 0;
@@ -458,7 +506,7 @@ function cotizar(paqueteId, adultos, ninos, conFotos) {
   const total = tour + fotos;
 
   return {
-    nombre: p.nombre, esTour: p.fotosExtra === true,
+    nombre: p.nombre, esTour: p.fotosExtra === true, privada: p.privada === true,
     adultos, ninos, bruto, tipoDesc, descPaquete, tour, fotos, total
   };
 }
@@ -500,9 +548,28 @@ async function getAccessToken() {
   return response.data.access_token;
 }
 
+// Mensajes (en español, de respaldo) cuando no hay lugar. La página los traduce con "motivo" y "libres".
+function mensajeSinCupo(r) {
+  const l = r.libres || {};
+  switch (r.motivo) {
+    case 'sin_lugares': return l.personas > 0
+      ? `Ese turno solo tiene ${l.personas} lugar${l.personas === 1 ? '' : 'es'} disponible${l.personas === 1 ? '' : 's'}.`
+      : 'Ese turno ya está lleno. Elige otro turno u otro día.';
+    case 'sin_tablas': return `En ese turno solo quedan ${l.tablas} tabla${l.tablas === 1 ? '' : 's'}. Cambia a kayaks o elige otro turno.`;
+    case 'sin_kayaks': return `En ese turno solo quedan ${l.kayaks} kayak${l.kayaks === 1 ? '' : 's'}. Cambia a tablas o elige otro turno.`;
+    case 'cerrado': return 'Ese turno no está disponible. Elige otro turno u otro día.';
+    case 'privada_ocupada': return 'Ese turno ya está reservado como salida privada. Elige otro turno u otro día.';
+    case 'ya_hay_reservas': return 'Una salida privada necesita el turno vacío y ese ya tiene reservas. Elige otro turno u otro día.';
+    default: return 'Ese turno ya no tiene lugar. Elige otro turno u otro día.';
+  }
+}
+
 // 2. Ruta para crear una orden (cuando el cliente hace clic en "Pagar")
 app.post('/api/crear-orden', async (req, res) => {
   const { paquete, adultos, ninos, conFotos, total, fecha, horaTexto, nombre, telefono, email } = req.body;
+  const tablas = parseInt(req.body.tablas, 10) || 0, kayaks = parseInt(req.body.kayaks, 10) || 0;
+  let turno = parseInt(req.body.turno, 10) || 0;
+  if (!turno && req.body.hora) turno = { '06:00': 1, '10:00': 2 }[String(req.body.hora)] || 0;
 
   if (!paquete) {
     console.warn('Intento de orden sin paquete:', req.body);
@@ -519,8 +586,7 @@ app.post('/api/crear-orden', async (req, res) => {
 
   /* Si la página mandó el total que le mostró al cliente y NO coincide con el
      del servidor, NO SE COBRA. Puede pasar si el cliente tenía abierta una
-     versión vieja de la página (por ejemplo una que todavía ofrecía el
-     anticipo del 40%) o si booking.js y server.js quedaron con precios
+     versión vieja de la página o si booking.js y server.js quedaron con precios
      distintos. Cobrar un monto diferente al que el cliente vio sería cobrarle
      de más o de menos: mejor pedirle que recargue. */
   if (typeof total !== 'number' || Math.round(total) !== monto) {
@@ -530,6 +596,39 @@ app.post('/api/crear-orden', async (req, res) => {
       error: 'El precio de tu reserva cambió. Recarga la página para ver el precio actual.',
       recargar: true
     });
+  }
+
+  const personas = c.adultos + c.ninos;
+
+  /* ── Calendario: fecha, turno, equipo y lugar disponible ── */
+  let apartado = null;
+  if (almacen) {
+    if (!cupos.fechaValida(fecha) || ![1, 2].includes(turno)) {
+      return res.status(409).json({ error: 'Actualizamos las reservas: recarga la página y elige día y turno.', recargar: true });
+    }
+    const eq = cupos.validarEquipo(personas, tablas, kayaks);
+    if (!eq.ok) {
+      return res.status(400).json({ error: 'Revisa cuántas tablas y kayaks van a usar.', motivo: eq.motivo, faltan: eq.faltan });
+    }
+    const inicio = cupos.inicioTurnoMs(fecha, turno), ahora = Date.now();
+    if (inicio < ahora + 8 * 3600000) {
+      return res.status(400).json({ error: 'Ese turno ya no admite reservas en línea (se reserva con 8 horas de anticipación). Escríbenos por WhatsApp.', motivo: 'muy_pronto' });
+    }
+    if (inicio > ahora + 365 * 86400000) {
+      return res.status(400).json({ error: 'Solo se puede reservar hasta con un año de anticipación.', motivo: 'muy_lejos' });
+    }
+    try {
+      const ap = await almacen.apartar(fecha, turno, { personas, tablas, kayaks, privada: c.privada }, {
+        nombre: lineaSegura(nombre, 60), telefono: lineaSegura(telefono, 30), email: lineaSegura(email, 100), paquete
+      });
+      if (!ap.ok) {
+        return res.status(409).json({ error: mensajeSinCupo(ap), sinCupo: true, motivo: ap.motivo, libres: ap.libres });
+      }
+      apartado = { id: ap.id, fecha, turno, paquete, tablas, kayaks, personas, privada: c.privada };
+    } catch (e) {
+      console.error('Calendario (apartar):', e.message);
+      return res.status(503).json({ error: 'No pudimos revisar la disponibilidad en este momento. Intenta de nuevo o escríbenos por WhatsApp.' });
+    }
   }
 
   const pl = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
@@ -542,16 +641,19 @@ app.post('/api/crear-orden', async (req, res) => {
      de "Ha recibido un pago" que te manda PayPal trae esta descripción, así que
      aunque el correo del servidor falle, ahí ves qué reservó, cuándo, quién y su
      teléfono. PayPal acepta máximo 127 caracteres en la descripción. */
-  const quien = [
-    lineaSegura(nombre, 22), lineaSegura(telefono, 18)
-  ].filter(Boolean).join(' · ');
-  const cuando = [fechaCorta(fecha), lineaSegura(horaTexto, 10)].filter(Boolean).join(' ');
+  const quien = [lineaSegura(nombre, 22), lineaSegura(telefono, 18)].filter(Boolean).join(' · ');
   const descripcion = [
-    `${c.nombre} ${pl(c.adultos, 'adulto', 'adultos')}` + (c.ninos ? ` + ${c.ninos} ${c.esTour ? 'menor(es)' : 'niño(s)'}` : ''),
-    cuando, quien
+    `Tour ${c.privada ? 'privado' : 'compartido'} · ${personas} pers`,
+    apartado ? `Turno ${turno}` : '',
+    equipoTexto(tablas, kayaks, 'es', true),
+    fechaCorta(fecha), quien
   ].filter(Boolean).join(' · ').slice(0, 127);
-  // El detalle completo (descuentos, fotos) y el correo del cliente van en "custom_id" (hasta 255).
-  const idPersonalizado = [detalle, lineaSegura(email, 80)].filter(Boolean).join(' | ').slice(0, 255);
+  /* "custom_id" (hasta 255): primero la parte que lee el servidor al cobrar
+     (qué lugar se apartó), luego el correo del cliente y el detalle del precio. */
+  const maquina = apartado
+    ? `H:${apartado.id}|${fecha}|${turno}|${paquete}|${tablas}|${kayaks}|${personas}|${c.privada ? 1 : 0}`
+    : '';
+  const idPersonalizado = [maquina, lineaSegura(email, 80), detalle].filter(Boolean).join(' | ').slice(0, 255);
 
   try {
     const accessToken = await getAccessToken();
@@ -577,13 +679,26 @@ app.post('/api/crear-orden', async (req, res) => {
     res.json({ id: order.data.id }); // devuelve el ID de la orden al frontend
   } catch (error) {
     console.error('Error creando orden:', error.response?.data || error);
+    if (apartado) almacen.liberar(apartado.fecha, apartado.turno, apartado.id).catch(() => {});
     res.status(500).json({ error: 'No se pudo crear la orden' });
   }
 });
 
+// Reembolso automático (solo si se cobró y justo entonces ya no había lugar).
+async function reembolsarCaptura(accessToken, captureId) {
+  const r = await axios({
+    url: `${PAYPAL_API}/v2/payments/captures/${captureId}/refund`,
+    method: 'post',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${accessToken}` },
+    data: {}
+  });
+  return r.data;
+}
+
 // 3. Ruta para capturar (finalizar) el pago y notificar por correo
 app.post('/api/capturar-orden', async (req, res) => {
   const { orderID, reserva } = req.body;
+  let cupo = null;
   try {
     const accessToken = await getAccessToken();
 
@@ -602,6 +717,20 @@ app.post('/api/capturar-orden', async (req, res) => {
       return res.status(400).json({ error: 'El monto de la orden no es válido' });
     }
 
+    /* El lugar apartado al crear la orden viene escrito en la orden de PayPal
+       (la escribió ESTE servidor, el navegador no puede cambiarlo). */
+    const cid = String(orden.data?.purchase_units?.[0]?.custom_id || '');
+    const m = /^H:([a-z0-9]+)\|(\d{4}-\d{2}-\d{2})\|([12])\|([a-z0-9]+)\|(\d+)\|(\d+)\|(\d+)\|([01])/.exec(cid);
+    if (m) cupo = { id: m[1], fecha: m[2], turno: +m[3], paquete: m[4], tablas: +m[5], kayaks: +m[6], personas: +m[7], privada: m[8] === '1' };
+
+    if (almacen && cupo) {
+      // Que el apartado siga vigente (si venció, se intenta apartar otra vez). Si ya no hay lugar, NO se cobra.
+      const rf = await almacen.refrescar(cupo.fecha, cupo.turno, cupo.id, cupo);
+      if (!rf.ok) {
+        return res.status(409).json({ error: mensajeSinCupo(rf), sinCupo: true, motivo: rf.motivo, libres: rf.libres });
+      }
+    }
+
     const capture = await axios({
       url: `${PAYPAL_API}/v2/checkout/orders/${orderID}/capture`,
       method: 'post',
@@ -613,15 +742,159 @@ app.post('/api/capturar-orden', async (req, res) => {
 
     console.log('Pago exitoso:', capture.data.id);
 
+    // Datos para el correo y para el calendario (lo del lugar sale del servidor, no del navegador).
+    const r = reserva || {};
+    const cap0 = (((capture.data.purchase_units || [])[0] || {}).payments || {}).captures || [];
+    const capturaId = (cap0[0] || {}).id;
+    const completa = Object.assign({}, r, cupo ? { fecha: cupo.fecha, turno: cupo.turno, tablas: cupo.tablas, kayaks: cupo.kayaks, privada: cupo.privada } : {},
+      (almacen && !cupo) ? { sinCupo: true } : {});
+
+    if (almacen && cupo) {
+      const conf = await almacen.confirmar(cupo.fecha, cupo.turno, cupo.id, cupo, {
+        nombre: lineaSegura(r.nombre, 60), telefono: lineaSegura(r.telefono, 30), email: lineaSegura(r.email, 100),
+        paquete: cupo.paquete, orden: orderID, captura: capturaId, total: r.total || '', idioma: r.idioma === 'en' ? 'en' : 'es'
+      });
+      if (!conf.ok) {
+        /* Muy raro: se cobró y justo ahora ya no hay lugar. Se devuelve el dinero
+           completo, se avisa al cliente y al dueño. */
+        console.error('COBRADO SIN LUGAR — se reembolsa:', orderID, capturaId, conf.motivo);
+        let reembolsado = false;
+        try { await reembolsarCaptura(accessToken, capturaId); reembolsado = true; } catch (e) { console.error('FALLÓ EL REEMBOLSO AUTOMÁTICO:', e.response?.data || e.message); }
+        avisarProblemaDeCupo(completa, capture.data, reembolsado).catch(() => {});
+        return res.status(409).json({
+          error: reembolsado ? 'El turno se llenó justo mientras pagabas. Te devolvimos tu pago completo.' : 'El turno se llenó justo mientras pagabas. Te escribiremos para devolverte tu pago.',
+          sinCupo: true, reembolsado
+        });
+      }
+    }
+
     res.json({ success: true, data: capture.data });
 
     // El correo con los datos de la reserva se manda después de contestar.
-    notificarReserva(reserva || {}, capture.data)
+    notificarReserva(completa, capture.data)
       .catch(e => console.error('Error inesperado al notificar la reserva:', e));
   } catch (error) {
     console.error('Error capturando orden:', error.response?.data || error);
+    if (almacen && cupo) almacen.liberar(cupo.fecha, cupo.turno, cupo.id).catch(() => {});
     res.status(500).json({ error: 'Error al capturar el pago' });
   }
+});
+
+// Aviso (al dueño y al cliente) cuando se cobró pero ya no había lugar.
+async function avisarProblemaDeCupo(reserva, captureData, reembolsado) {
+  const en = esIngles(reserva);
+  const cuando = `${fechaLarga(reserva.fecha, false, en ? 'en' : 'es')} · ${etiquetaTurno(reserva.turno, en ? 'en' : 'es')}`;
+  await enviarMail({
+    to: EMAIL_DESTINO,
+    subject: `⚠️ Pago ${reembolsado ? 'REEMBOLSADO' : 'POR REEMBOLSAR'}: el turno se llenó — ${lineaSegura(reserva.nombre || 'Cliente', 50)}`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:520px"><h2>⚠️ El turno se llenó mientras el cliente pagaba</h2>` +
+      `<p><strong>${esc(reserva.nombre)}</strong> · ${esc(reserva.telefono)} · ${esc(reserva.email)}<br>${esc(cuando)}</p>` +
+      `<p>${reembolsado ? 'Ya se le reembolsó el pago completo automáticamente.' : '<strong>No se pudo reembolsar automáticamente: hazlo tú desde PayPal.</strong>'} Escríbele para ofrecerle otro turno.</p></div>`
+  });
+  const para = correoValido(reserva.email);
+  if (!para) return;
+  await enviarMail({
+    to: para, replyTo: EMAIL_DESTINO,
+    subject: en ? 'Your cabopaddle booking: the shift filled up' : 'Tu reserva en cabopaddle: el turno se llenó',
+    html: en
+      ? `<div style="font-family:Arial,sans-serif;max-width:520px"><p>Hi ${esc(lineaSegura(reserva.nombre, 40))},</p><p>While you were paying, the last spots in the shift you chose (${esc(cuando)}) were taken. ${reembolsado ? 'We have refunded your payment in full.' : 'We will refund your payment in full shortly.'}</p><p>Please reply to this email or message us on WhatsApp and we will find you another shift.</p></div>`
+      : `<div style="font-family:Arial,sans-serif;max-width:520px"><p>Hola ${esc(lineaSegura(reserva.nombre, 40))},</p><p>Mientras pagabas, se ocuparon los últimos lugares del turno que elegiste (${esc(cuando)}). ${reembolsado ? 'Ya te devolvimos tu pago completo.' : 'Te devolveremos tu pago completo en breve.'}</p><p>Responde a este correo o escríbenos por WhatsApp y te ayudamos a elegir otro turno.</p></div>`
+  });
+}
+
+/* ── Disponibilidad pública: solo números, sin nombres ── */
+app.get('/api/disponibilidad', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const fecha = String(req.query.fecha || '');
+  if (!cupos.fechaValida(fecha)) return res.status(400).json({ ok: false, error: 'Fecha no válida' });
+  if (!almacen) return res.status(503).json({ ok: false, error: 'calendario_no_configurado' });
+  try {
+    res.json({ ok: true, fecha, capacidad: cupos.CAPACIDAD, turnos: await almacen.disponibilidad(fecha) });
+  } catch (e) {
+    console.error('Calendario (disponibilidad):', e.message);
+    res.status(503).json({ ok: false, error: 'calendario_no_disponible' });
+  }
+});
+
+/* ── Pantalla privada del dueño (admin.html): protegida con ADMIN_CLAVE ── */
+const intentosAdmin = new Map();   // ip -> { n, hasta }
+function guardiaAdmin(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  if (!ADMIN_CLAVE) return res.status(503).json({ error: 'La pantalla privada no está activada (falta ADMIN_CLAVE).' });
+  const ip = req.ip || 'x', ahora = Date.now();
+  const reg = intentosAdmin.get(ip) || { n: 0, hasta: 0 };
+  if (reg.n >= 8 && ahora < reg.hasta) return res.status(429).json({ error: 'Demasiados intentos. Espera unos minutos.' });
+  const dada = Buffer.from(String(req.get('x-admin-clave') || ''));
+  const real = Buffer.from(ADMIN_CLAVE);
+  const bien = dada.length === real.length && crypto.timingSafeEqual(dada, real);
+  if (!bien) {
+    intentosAdmin.set(ip, { n: (ahora < reg.hasta ? reg.n : 0) + 1, hasta: ahora + 10 * 60000 });
+    return res.status(401).json({ error: 'Contraseña incorrecta' });
+  }
+  intentosAdmin.delete(ip);
+  if (!almacen) return res.status(503).json({ error: 'calendario_no_configurado' });
+  next();
+}
+const turnoDe = (v) => { const n = parseInt(v, 10); return n === 1 || n === 2 ? n : 0; };
+
+app.get('/api/admin/dia', guardiaAdmin, async (req, res) => {
+  const fecha = String(req.query.fecha || '');
+  if (!cupos.fechaValida(fecha)) return res.status(400).json({ error: 'Fecha no válida' });
+  try { res.json({ ok: true, fecha, capacidad: cupos.CAPACIDAD, turnos: await almacen.dia(fecha) }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Resumen de los próximos días (la "agenda"): cuántas personas hay en cada turno.
+app.get('/api/admin/agenda', guardiaAdmin, async (req, res) => {
+  const desde = String(req.query.desde || '');
+  const dias = Math.min(Math.max(parseInt(req.query.dias, 10) || 14, 1), 31);
+  if (!cupos.fechaValida(desde)) return res.status(400).json({ error: 'Fecha no válida' });
+  try {
+    const lista = [];
+    for (let i = 0; i < dias; i++) {
+      const d = new Date(Date.parse(desde + 'T12:00:00Z') + i * 86400000).toISOString().slice(0, 10);
+      lista.push(d);
+    }
+    const filas = await Promise.all(lista.map(async (d) => {
+      const dia = await almacen.dia(d);
+      const resumen = {};
+      [1, 2].forEach(t => {
+        const rs = dia[t].reservas;
+        resumen[t] = { personas: rs.reduce((s, x) => s + (x.personas || 0), 0), reservas: rs.filter(x => x.estado !== 'cierre').length,
+                       privada: rs.some(x => x.privada && x.estado !== 'cierre'), cerrado: dia[t].cerrado, apartados: rs.filter(x => x.estado === 'hold').length };
+      });
+      return { fecha: d, turnos: resumen };
+    }));
+    res.json({ ok: true, dias: filas });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/bloquear', guardiaAdmin, async (req, res) => {
+  const { fecha, nota } = req.body || {}, turno = turnoDe(req.body && req.body.turno);
+  if (!cupos.fechaValida(fecha) || !turno) return res.status(400).json({ error: 'Datos no válidos' });
+  try { res.json(await almacen.bloquear(fecha, turno, nota)); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/manual', guardiaAdmin, async (req, res) => {
+  const b = req.body || {}, turno = turnoDe(b.turno);
+  if (!cupos.fechaValida(b.fecha) || !turno) return res.status(400).json({ error: 'Datos no válidos' });
+  const personas = parseInt(b.personas, 10) || 0, tablas = parseInt(b.tablas, 10) || 0, kayaks = parseInt(b.kayaks, 10) || 0;
+  if (personas < 1 || personas > cupos.CAPACIDAD.personas) return res.status(400).json({ error: 'Personas: de 1 a 8' });
+  const eq = cupos.validarEquipo(personas, tablas, kayaks);
+  if (!eq.ok) return res.status(400).json({ error: 'Las tablas y kayaks no coinciden con las personas', motivo: eq.motivo, faltan: eq.faltan });
+  try {
+    const r = await almacen.agregarManual(b.fecha, turno, { personas, tablas, kayaks, privada: b.privada === true }, {
+      nombre: lineaSegura(b.nombre, 60) || 'Reserva manual', telefono: lineaSegura(b.telefono, 30), nota: lineaSegura(b.nota, 120)
+    }, b.forzar === true);
+    res.status(r.ok ? 200 : 409).json(Object.assign({}, r, r.ok ? {} : { error: mensajeSinCupo(r) }));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/quitar', guardiaAdmin, async (req, res) => {
+  const { fecha, id } = req.body || {}, turno = turnoDe(req.body && req.body.turno);
+  if (!cupos.fechaValida(fecha) || !turno || !id) return res.status(400).json({ error: 'Datos no válidos' });
+  try { const r = await almacen.quitar(fecha, turno, String(id)); res.status(r.ok ? 200 : 404).json(r); }
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // Responde "ok" y la versión: sirve para comprobar que Render ya tiene el código nuevo.
@@ -632,7 +905,8 @@ app.post('/api/capturar-orden', async (req, res) => {
 //  · Gmail (respaldo): intenta iniciar sesión por SMTP.
 let ultimaVerificacion = { t: 0, r: null };
 app.get('/salud', async (req, res) => {
-  const base = { ok: true, version: '2026-11-02-1200', correo: !!(RESEND_API_KEY || transporter), via: RESEND_API_KEY ? 'resend' : (transporter ? 'smtp' : null) };
+  const base = { ok: true, version: '2026-12-14-cupos', correo: !!(RESEND_API_KEY || transporter), via: RESEND_API_KEY ? 'resend' : (transporter ? 'smtp' : null),
+                 calendario: !!almacen, admin: !!ADMIN_CLAVE };
   if (req.query.correo !== '1' || !(RESEND_API_KEY || transporter)) return res.json(base);
   if (Date.now() - ultimaVerificacion.t > 60000) {
     ultimaVerificacion.t = Date.now();
@@ -656,6 +930,13 @@ app.get('/salud', async (req, res) => {
     }
   }
   res.json({ ...base, ...ultimaVerificacion.r });
+});
+
+// Comprueba (sin tocar datos) que la base de datos del calendario conteste.
+app.get('/salud/calendario', async (req, res) => {
+  if (!almacen) return res.json({ calendario: 'no configurado (faltan UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN)' });
+  try { res.json({ calendario: (await ejecutarRedis(['PING'])) === 'PONG' ? 'ok' : 'respuesta rara' }); }
+  catch (e) { res.json({ calendario: 'ERROR', detalle: String(e.message).slice(0, 160) }); }
 });
 
 const PORT = process.env.PORT || 3000;
